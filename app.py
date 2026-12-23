@@ -10,7 +10,7 @@ from sklearn.cluster import KMeans
 from sklearn.preprocessing import PowerTransformer
 
 st.set_page_config(
-    page_title="SWYNEX RFM Customer Segmentation",
+    page_title="SWYNEX RFM Intelligence Studio",
     page_icon="📊",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -19,7 +19,8 @@ st.set_page_config(
 
 @dataclass(frozen=True)
 class AppConfig:
-    project_title: str = "SWYNEX RFM Customer Segmentation"
+    project_title: str = "SWYNEX RFM Intelligence Studio"
+    subtitle: str = "Unsupervised Customer Segmentation, Live Scoring & Revenue Impact"
     dataset_name: str = "UCI Online Retail II"
     raw_rows: int = 1_067_371
     clean_rows: int = 776_577
@@ -61,10 +62,10 @@ class AppConfig:
     )
     action_map: dict[str, str] = field(
         default_factory=lambda: {
-            "Champions": "VIP loyalty perks, early access, retention focus",
-            "At-Risk Loyalists": "High-priority personalized win-back offers",
-            "Promising Recent": "Cross-sell bundles and repeat-order incentives",
-            "Hibernating": "Low-cost automated reactivation; limit paid acquisition",
+            "Champions": "VIP loyalty perks, early access, and dedicated retention touchpoints.",
+            "At-Risk Loyalists": "High-priority personalized win-back offers before churn becomes permanent.",
+            "Promising Recent": "Cross-sell bundles, onboarding nudges, and second-order incentives.",
+            "Hibernating": "Low-cost automated reactivation flows; cap paid acquisition spend.",
         }
     )
     metrics: dict[str, float] = field(
@@ -88,13 +89,43 @@ CFG = AppConfig()
 SEGMENTS_SUMMARY = pd.DataFrame(
     {
         "Segment": ["Champions", "At-Risk Loyalists", "Promising Recent", "Hibernating"],
+        "Cluster": [0, 2, 3, 1],
         "Customers": [1210, 1441, 1237, 1964],
         "Customer_Pct": [20.7, 24.6, 21.1, 33.6],
         "Revenue_Pct": [73.8, 16.6, 5.9, 3.7],
         "Avg_Recency": [27.7, 227.9, 28.6, 394.2],
         "Avg_Orders": [18.9, 5.1, 3.0, 1.4],
         "Avg_Spend_GBP": [10409, 1970, 816, 319],
+        "Z_Recency": [-1.15, 0.55, -1.10, 1.25],
+        "Z_Frequency": [1.45, 0.25, -0.35, -0.95],
+        "Z_Monetary": [1.55, 0.35, -0.30, -1.05],
     }
+)
+
+st.markdown(
+    """
+    <style>
+        .hero-card {
+            background: linear-gradient(135deg, rgba(16,185,129,0.14), rgba(56,189,248,0.08));
+            border: 1px solid rgba(148,163,184,0.22);
+            border-radius: 14px;
+            padding: 18px 22px;
+            margin-bottom: 14px;
+        }
+        .seg-pill {
+            display: inline-block;
+            padding: 4px 10px;
+            border-radius: 999px;
+            font-size: 0.82rem;
+            font-weight: 600;
+            background: rgba(16,185,129,0.16);
+            color: #6EE7B7;
+            border: 1px solid rgba(16,185,129,0.35);
+            margin-bottom: 8px;
+        }
+    </style>
+    """,
+    unsafe_allow_html=True,
 )
 
 
@@ -126,14 +157,14 @@ def _fit_fallback_bundle_from_df(df: pd.DataFrame) -> dict:
 @st.cache_resource
 def load_model_bundle() -> tuple[dict, str]:
     if CFG.bundle_path.exists():
-        return joblib.load(CFG.bundle_path), f"Loaded bundle: {CFG.bundle_path}"
+        return joblib.load(CFG.bundle_path), f"Bundle: {CFG.bundle_path.name}"
 
     for candidate in (CFG.segments_csv_path, CFG.clean_csv_path):
         if candidate.exists():
             cols_present = set(pd.read_csv(candidate, nrows=1).columns)
             if set(CFG.rfm_cols).issubset(cols_present):
                 df_src = pd.read_csv(candidate)
-                return _fit_fallback_bundle_from_df(df_src), f"Fallback fit from {candidate}"
+                return _fit_fallback_bundle_from_df(df_src), f"Fallback fit: {candidate.name}"
 
     anchors = pd.DataFrame(
         {
@@ -142,7 +173,34 @@ def load_model_bundle() -> tuple[dict, str]:
             "Monetary": [10409.0, 319.0, 1970.0, 816.0, 550.0, 150.0],
         }
     )
-    return _fit_fallback_bundle_from_df(anchors), "Fallback anchor fit (no bundle/CSV found)"
+    return _fit_fallback_bundle_from_df(anchors), "Fallback anchor fit"
+
+
+@st.cache_data
+def load_customer_dataset() -> tuple[pd.DataFrame, str]:
+    for candidate in (CFG.segments_csv_path, CFG.clean_csv_path):
+        if candidate.exists():
+            df = pd.read_csv(candidate)
+            if "Segment" not in df.columns and "Cluster" in df.columns:
+                df["Segment"] = df["Cluster"].map(CFG.segment_map).fillna("Unassigned")
+            return df, candidate.name
+
+    rng = np.random.default_rng(CFG.random_state)
+    rows = []
+    for _, r in SEGMENTS_SUMMARY.iterrows():
+        n_sample = max(40, int(r["Customers"] / 12))
+        rows.append(
+            pd.DataFrame(
+                {
+                    "Customer ID": rng.integers(12346, 18287, size=n_sample),
+                    "Recency": np.clip(rng.normal(r["Avg_Recency"], r["Avg_Recency"] * 0.35, n_sample), 1, 739),
+                    "Frequency": np.clip(rng.poisson(max(1.0, r["Avg_Orders"]), n_sample), 1, 120),
+                    "Monetary": np.clip(rng.lognormal(np.log(max(50.0, r["Avg_Spend_GBP"])), 0.65, n_sample), 5, 250000),
+                    "Segment": r["Segment"],
+                }
+            )
+        )
+    return pd.concat(rows, ignore_index=True), "simulated_preview"
 
 
 def predict_rfm(df_input: pd.DataFrame, bundle: dict) -> pd.DataFrame:
@@ -157,7 +215,8 @@ def predict_rfm(df_input: pd.DataFrame, bundle: dict) -> pd.DataFrame:
 
     model = bundle["model"]
     clusters = model.predict(trans_vals)
-    min_dist = model.transform(trans_vals).min(axis=1)
+    dists = model.transform(trans_vals)
+    min_dist = dists.min(axis=1)
 
     seg_map = bundle.get("segment_map", CFG.segment_map)
     action_map = bundle.get("action_map", CFG.action_map)
@@ -171,58 +230,216 @@ def predict_rfm(df_input: pd.DataFrame, bundle: dict) -> pd.DataFrame:
 
 
 bundle, bundle_status = load_model_bundle()
+customers_df, data_source_label = load_customer_dataset()
 
 with st.sidebar:
     st.title(CFG.project_title)
-    st.caption(f"{CFG.dataset_name} · {CFG.scaler_name} + K={CFG.n_clusters}")
-    st.info(bundle_status)
+    st.caption(f"{CFG.dataset_name} · K-Means ({CFG.scaler_name}, K={CFG.n_clusters})")
+    st.success(bundle_status)
+    st.caption(f"Dataset source: {data_source_label}")
+
+    selected_segments = st.multiselect(
+        "Filter segments",
+        options=list(CFG.segment_order),
+        default=list(CFG.segment_order),
+    )
+    max_recency = st.slider(
+        "Max Recency (days)",
+        min_value=30,
+        max_value=740,
+        value=740,
+        step=10,
+    )
+    st.divider()
     st.markdown(
-        f"- **Clean rows:** {CFG.clean_rows:,} / {CFG.raw_rows:,}\n"
-        f"- **Customers:** {CFG.customer_count:,}\n"
-        f"- **Task 3 Silhouette:** {CFG.metrics['task3_silhouette']:.4f}\n"
-        f"- **Bootstrap ARI:** {CFG.metrics['bootstrap_ari_mean']:.4f} ± {CFG.metrics['bootstrap_ari_std']:.4f}"
+        f"**Pipeline Summary**\n"
+        f"- Raw → Clean: `{CFG.raw_rows:,}` → `{CFG.clean_rows:,}`\n"
+        f"- Profiles: `{CFG.customer_count:,}`\n"
+        f"- Bootstrap ARI: `{CFG.metrics['bootstrap_ari_mean']:.4f} ± {CFG.metrics['bootstrap_ari_std']:.4f}`"
     )
 
-st.header(CFG.project_title)
-st.caption("Live single-customer scoring, batch CSV predictions, segment overview, and saved charts.")
+active_segments = selected_segments or list(CFG.segment_order)
+filtered_summary = SEGMENTS_SUMMARY[SEGMENTS_SUMMARY["Segment"].isin(active_segments)].copy()
 
-m1, m2, m3, m4 = st.columns(4)
-m1.metric("Silhouette (Task 3)", f"{CFG.metrics['task3_silhouette']:.4f}", "+0.0123 vs Task 2")
-m2.metric("DBI (Lower is Better)", f"{CFG.metrics['task3_dbi']:.4f}", "-0.0193 vs Task 2")
-m3.metric("CHI (Higher is Better)", f"{CFG.metrics['task3_chi']:,.2f}", "+307.91 vs Task 2")
-m4.metric("Holdout Test Sil.", f"{CFG.metrics['test_silhouette']:.4f}", f"Val {CFG.metrics['val_silhouette']:.4f}")
-
-tab_form, tab_batch, tab_overview, tab_charts = st.tabs(
-    ["Live Prediction Form", "Batch CSV Scoring", "Segments Overview", "Pipeline Charts"]
+st.markdown(
+    f"""
+    <div class="hero-card">
+        <div class="seg-pill">SWYNEX ML Internship · Task 04 Capstone</div>
+        <h2 style="margin:0 0 4px 0;">{CFG.project_title}</h2>
+        <p style="margin:0;color:#CBD5E1;">{CFG.subtitle}</p>
+    </div>
+    """,
+    unsafe_allow_html=True,
 )
 
-with tab_form:
+k1, k2, k3, k4, k5 = st.columns(5)
+k1.metric("Silhouette (Task 3)", f"{CFG.metrics['task3_silhouette']:.4f}", "+0.0123")
+k2.metric("Davies-Bouldin (↓)", f"{CFG.metrics['task3_dbi']:.4f}", "-0.0193")
+k3.metric("Calinski-Harabasz (↑)", f"{CFG.metrics['task3_chi']:,.2f}", "+307.91")
+k4.metric("Holdout Test Sil.", f"{CFG.metrics['test_silhouette']:.4f}", f"Val {CFG.metrics['val_silhouette']:.4f}")
+k5.metric("Champions Revenue", "73.8%", "20.7% of buyers")
+
+tab_exec, tab_explorer, tab_live, tab_batch, tab_charts = st.tabs(
+    [
+        "Executive Overview",
+        "3D Cluster Explorer",
+        "Live Customer Scorer",
+        "Batch CSV Scoring",
+        "Pipeline Charts",
+    ]
+)
+
+with tab_exec:
+    c_left, c_right = st.columns([1.25, 1])
+
+    with c_left:
+        fig_share = go.Figure()
+        fig_share.add_bar(
+            name="Customer Share (%)",
+            x=filtered_summary["Segment"],
+            y=filtered_summary["Customer_Pct"],
+            marker_color="#38BDF8",
+            text=[f"{v:.1f}%" for v in filtered_summary["Customer_Pct"]],
+            textposition="outside",
+        )
+        fig_share.add_bar(
+            name="Revenue Share (%)",
+            x=filtered_summary["Segment"],
+            y=filtered_summary["Revenue_Pct"],
+            marker_color="#10B981",
+            text=[f"{v:.1f}%" for v in filtered_summary["Revenue_Pct"]],
+            textposition="outside",
+        )
+        fig_share.update_layout(
+            barmode="group",
+            title="Pareto Concentration: Customer Share vs. Revenue Share",
+            yaxis_title="Percentage (%)",
+            yaxis_range=[0, 88],
+            template="plotly_dark",
+            height=390,
+        )
+        st.plotly_chart(fig_share, use_container_width=True)
+
+    with c_right:
+        heatmap_cols = ["Z_Recency", "Z_Frequency", "Z_Monetary"]
+        fig_hm = px.imshow(
+            filtered_summary.set_index("Segment")[heatmap_cols],
+            text_auto=".2f",
+            aspect="auto",
+            color_continuous_scale="RdYlGn",
+            origin="upper",
+            title="Segment Behavioral Fingerprint (Scaled Z-Scores)",
+        )
+        fig_hm.update_layout(template="plotly_dark", height=390)
+        st.plotly_chart(fig_hm, use_container_width=True)
+
+    st.subheader("Segment Playbook & Economics")
+    st.dataframe(
+        filtered_summary[["Segment", "Customers", "Customer_Pct", "Revenue_Pct", "Avg_Recency", "Avg_Orders", "Avg_Spend_GBP"]],
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    play_cols = st.columns(2)
+    for idx, row in filtered_summary.iterrows():
+        with play_cols[idx % 2]:
+            st.markdown(
+                f"**{row['Segment']}** — {row['Customers']:,} customers · "
+                f"Avg spend **£{row['Avg_Spend_GBP']:,}** · Recency **{row['Avg_Recency']:.1f}d**  \n"
+                f"Action: {CFG.action_map.get(row['Segment'], '')}"
+            )
+
+with tab_explorer:
+    df_plot = customers_df.copy()
+    if "Segment" in df_plot.columns:
+        df_plot = df_plot[df_plot["Segment"].isin(active_segments)]
+    if "Recency" in df_plot.columns:
+        df_plot = df_plot[df_plot["Recency"] <= max_recency]
+    if len(df_plot) > 2500:
+        df_plot = df_plot.sample(2500, random_state=CFG.random_state)
+
+    log_df = df_plot.copy()
+    log_df["Log_Recency"] = np.log1p(log_df["Recency"].clip(lower=0))
+    log_df["Log_Frequency"] = np.log1p(log_df["Frequency"].clip(lower=0))
+    log_df["Log_Monetary"] = np.log1p(log_df["Monetary"].clip(lower=0))
+
+    fig_3d = px.scatter_3d(
+        log_df,
+        x="Log_Recency",
+        y="Log_Frequency",
+        z="Log_Monetary",
+        color="Segment" if "Segment" in log_df.columns else None,
+        color_discrete_map=CFG.segment_colors,
+        opacity=0.72,
+        title="Interactive 3D RFM Space (log1p-compressed for visual separation)",
+        height=560,
+    )
+    fig_3d.update_traces(marker=dict(size=4))
+    fig_3d.update_layout(template="plotly_dark")
+    st.plotly_chart(fig_3d, use_container_width=True)
+
+with tab_live:
+    st.markdown("Test a customer's RFM profile against the fitted Yeo-Johnson + K-Means bundle.")
+    preset = st.selectbox(
+        "Quick persona preset",
+        [
+            "Custom",
+            "Champion VIP (Recency 14d, 22 orders, £14,500)",
+            "At-Risk Loyalist (Recency 240d, 6 orders, £2,400)",
+            "Promising Recent (Recency 25d, 3 orders, £850)",
+            "Hibernating (Recency 420d, 1 order, £250)",
+        ],
+    )
+    presets = {
+        "Champion VIP (Recency 14d, 22 orders, £14,500)": (14.0, 22.0, 14500.0),
+        "At-Risk Loyalist (Recency 240d, 6 orders, £2,400)": (240.0, 6.0, 2400.0),
+        "Promising Recent (Recency 25d, 3 orders, £850)": (25.0, 3.0, 850.0),
+        "Hibernating (Recency 420d, 1 order, £250)": (420.0, 1.0, 250.0),
+    }
+    def_r, def_f, def_m = presets.get(preset, (28.0, 18.0, 10400.0))
+
     with st.form("live_rfm_form"):
         c1, c2, c3, c4 = st.columns(4)
         customer_id = c1.number_input("Customer ID", min_value=1, value=12347, step=1)
-        recency = c2.number_input("Recency (days)", min_value=0.0, value=28.0, step=1.0)
-        frequency = c3.number_input("Frequency (orders)", min_value=1.0, value=18.0, step=1.0)
-        monetary = c4.number_input("Monetary (GBP)", min_value=0.0, value=10400.0, step=50.0)
-        submitted = st.form_submit_button("Predict Segment")
+        recency = c2.number_input("Recency (days)", min_value=0.0, value=def_r, step=1.0)
+        frequency = c3.number_input("Frequency (orders)", min_value=1.0, value=def_f, step=1.0)
+        monetary = c4.number_input("Monetary (£)", min_value=0.0, value=def_m, step=50.0)
+        submitted = st.form_submit_button("Score Customer")
 
     form_df = pd.DataFrame(
         [{"Customer ID": int(customer_id), "Recency": recency, "Frequency": frequency, "Monetary": monetary}]
     )
     pred_row = predict_rfm(form_df, bundle).iloc[0]
 
-    if submitted or "live_pred_shown" not in st.session_state:
-        st.session_state["live_pred_shown"] = True
-    st.success(f"**Predicted Segment:** {pred_row['Segment']} (Cluster {int(pred_row['Cluster'])})")
-    st.write(f"**Recommended Action:** {pred_row['Recommended_Action']}")
-    st.caption(f"Centroid Distance: {pred_row['Centroid_Distance']}")
+    if submitted or "live_scored" not in st.session_state:
+        st.session_state["live_scored"] = True
+
+    res_l, res_r = st.columns([1.2, 1])
+    with res_l:
+        st.success(f"**Predicted Segment:** {pred_row['Segment']} (Cluster {int(pred_row['Cluster'])})")
+        st.write(f"**Recommended Action:** {pred_row['Recommended_Action']}")
+        st.caption(f"Centroid Distance: {pred_row['Centroid_Distance']} · Est. AOV: £{monetary / max(frequency, 1):,.2f}")
+
+    with res_r:
+        bench = SEGMENTS_SUMMARY.set_index("Segment").loc[
+            pred_row["Segment"] if pred_row["Segment"] in SEGMENTS_SUMMARY["Segment"].values else "Champions"
+        ]
+        comp_df = pd.DataFrame(
+            {
+                "Metric": ["Recency (days)", "Orders", "Spend (£)"],
+                "Input": [recency, frequency, monetary],
+                "Segment Avg": [bench["Avg_Recency"], bench["Avg_Orders"], bench["Avg_Spend_GBP"]],
+            }
+        )
+        st.dataframe(comp_df, use_container_width=True, hide_index=True)
 
 with tab_batch:
     uploaded_file = st.file_uploader("Upload CSV with Recency, Frequency, Monetary columns", type=["csv"])
     if uploaded_file is not None:
         batch_df = pd.read_csv(uploaded_file)
     elif CFG.clean_csv_path.exists():
-        batch_df = pd.read_csv(CFG.clean_csv_path).head(25)
-        st.caption(f"Previewing first 25 rows from {CFG.clean_csv_path}.")
+        batch_df = pd.read_csv(CFG.clean_csv_path).head(100)
+        st.caption(f"Showing first 100 rows from {CFG.clean_csv_path.name}.")
     else:
         batch_df = pd.DataFrame(
             {
@@ -232,11 +449,23 @@ with tab_batch:
                 "Monetary": [77183.6, 4310.0, 334.4, 40596.0],
             }
         )
-        st.caption("Using built-in sample rows.")
 
     if set(CFG.rfm_cols).issubset(batch_df.columns):
         scored_df = predict_rfm(batch_df, bundle)
-        st.dataframe(scored_df, width="stretch", hide_index=True)
+        seg_counts = scored_df["Segment"].value_counts().reset_index()
+        seg_counts.columns = ["Segment", "Count"]
+        fig_b = px.bar(
+            seg_counts,
+            x="Segment",
+            y="Count",
+            color="Segment",
+            color_discrete_map=CFG.segment_colors,
+            title="Batch Scoring Segment Distribution",
+        )
+        fig_b.update_layout(template="plotly_dark", height=320)
+        st.plotly_chart(fig_b, use_container_width=True)
+
+        st.dataframe(scored_df, use_container_width=True, hide_index=True)
         st.download_button(
             "Download predictions.csv",
             data=scored_df.to_csv(index=False).encode("utf-8"),
@@ -246,29 +475,10 @@ with tab_batch:
     else:
         st.error(f"Missing required columns: {', '.join(CFG.rfm_cols)}")
 
-with tab_overview:
-    fig = go.Figure()
-    fig.add_bar(name="Customers %", x=SEGMENTS_SUMMARY["Segment"], y=SEGMENTS_SUMMARY["Customer_Pct"])
-    fig.add_bar(name="Revenue %", x=SEGMENTS_SUMMARY["Segment"], y=SEGMENTS_SUMMARY["Revenue_Pct"])
-    fig.update_layout(barmode="group", title="Customer Share vs. Revenue Share (Online Retail II)")
-    st.plotly_chart(fig, width="stretch")
-
-    fig_spend = px.bar(
-        SEGMENTS_SUMMARY,
-        x="Segment",
-        y="Avg_Spend_GBP",
-        color="Segment",
-        color_discrete_map=CFG.segment_colors,
-        text="Avg_Spend_GBP",
-        title="Average Spend per Segment (GBP)",
-    )
-    st.plotly_chart(fig_spend, width="stretch")
-    st.dataframe(SEGMENTS_SUMMARY, width="stretch", hide_index=True)
-
 with tab_charts:
     chart_files = sorted(CFG.assets_dir.glob("*.png")) if CFG.assets_dir.exists() else []
     if chart_files:
-        selected = st.selectbox("Select saved chart", [p.name for p in chart_files])
-        st.image(str(CFG.assets_dir / selected), width="stretch")
+        selected = st.selectbox("Select saved pipeline chart", [p.name for p in chart_files])
+        st.image(str(CFG.assets_dir / selected), use_container_width=True)
     else:
         st.info("No PNG charts found in assets/.")
